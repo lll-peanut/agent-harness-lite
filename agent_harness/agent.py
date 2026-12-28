@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
-from typing import Any
 
 from .context import ContextManager
 from .model import ModelClient
+from .executor import TRANSIENT, classify, execute
 from .session import SQLiteSession
 from .tools import ToolRegistry
 from .trace import TraceRecorder
@@ -31,6 +32,7 @@ class Agent:
 
     def run(self, user_input: str) -> str:
         sid = self.config.session_id
+        uncertain = set()
         messages = self.session.load(sid)
         if not messages:
             self.session.append(sid, {"role": "system", "content": self.config.system_prompt})
@@ -47,7 +49,7 @@ class Agent:
             try:
                 response = self.model.generate(prompt, self.tools.schemas())
             except Exception as exc:
-                self.trace.record(sid, turn, "agent_error", status="failed", error=str(exc))
+                self.trace.record(sid, turn, "agent_error", status="failed", error=type(exc).__name__)
                 raise
             self.trace.record(sid, turn, "model_response", status="finished",
                               input_tokens=response.usage.input_tokens,
@@ -62,24 +64,54 @@ class Agent:
                 self.trace.record(sid, turn, "agent_finish", status="finished")
                 return text
 
+            ids = [call.id for call in response.tool_calls]
+            if not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
+                self.trace.record(sid, turn, "agent_error", status="failed", error="invalid_call_id")
+                raise ValueError("missing or duplicate tool call ID")
+
             assistant_msg = {"role": "assistant", "content": response.text or "",
                              "tool_calls": [{"id": c.id, "name": c.name, "arguments": c.arguments} for c in response.tool_calls]}
             self.session.append(sid, assistant_msg)
             messages.append(assistant_msg)
             for call in response.tool_calls:
-                self.trace.record(sid, turn, "tool_call", metadata={"tool": call.name, "call_id": call.id})
-                try:
-                    result = self.tools.invoke(call.name, call.arguments)
-                    status, error = "finished", None
-                except Exception as exc:
-                    result, status, error = {"error": str(exc)}, "failed", str(exc)
+                result = self._invoke(call, sid, turn, uncertain)
                 result_msg = {"role": "tool", "tool_call_id": call.id, "name": call.name,
                               "content": json.dumps(result, ensure_ascii=False)}
                 self.session.append(sid, result_msg)
                 messages.append(result_msg)
-                self.trace.record(sid, turn, "tool_result", status=status, error=error,
-                                  metadata={"tool": call.name, "call_id": call.id})
 
         self.trace.record(sid, self.config.max_turns, "agent_error", status="failed",
                           error="maximum turns exceeded")
         raise RuntimeError("maximum agent turns exceeded")
+
+    def _invoke(self, call, sid, turn, uncertain):
+        metadata = {"tool": call.name, "call_id": call.id}
+        self.trace.record(sid, turn, "tool_call", metadata=metadata)
+        start = time.monotonic()
+        attempts = []
+        code = None
+        try:
+            tool = self.tools.get(call.name)
+        except KeyError:
+            code, message = "unknown_tool", "Choose a registered tool."
+        else:
+            if call.name in uncertain:
+                code, message = "outcome_unknown", "Verify the previous operation before repeating it."
+            else:
+                try:
+                    result = execute(tool, call.arguments, attempts)
+                except Exception as exc:
+                    code, message = classify(exc)
+                    if not tool.idempotent and attempts and code not in ("permission_denied", "busy"):
+                        uncertain.add(call.name)
+                        message += " Outcome unknown. Do not repeat this operation. Verify its status."
+                    elif code in TRANSIENT:
+                        message += " No more attempts. Use another source or report failure."
+
+        if code:
+            result = {"error": {"code": code, "message": message}}
+        self.trace.record(sid, turn, "tool_result", status="failed" if code else "finished",
+                          error=code, duration_ms=(time.monotonic() - start) * 1000,
+                          metadata={**metadata, "attempts": len(attempts),
+                                    "retries": max(0, len(attempts) - 1), "history": attempts})
+        return result

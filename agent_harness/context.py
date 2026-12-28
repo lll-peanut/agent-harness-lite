@@ -15,5 +15,9 @@ class ContextManager:
             return [], False
         # Phase 1 uses deterministic truncation. A model-generated summary is a later upgrade.
         system = [messages[0]] if messages[0].get("role") == "system" else []
-        recent = messages[-6:]
+        # Keep an assistant tool request together with all its results.
+        start = max(len(system), len(messages) - 6)
+        while len(system) < start < len(messages) and messages[start]["role"] == "tool":
+            start -= 1
+        recent = messages[start:]
         return system + [{"role": "system", "content": "较早历史已省略，请以最近消息为准。"}] + recent, True
